@@ -62,7 +62,7 @@ O projeto preserva o Maven Wrapper e o build upstream. O `pom.xml` desta base ex
 .\mvnw.cmd -B verify
 ```
 
-Os testes de integracao ficam desativados por padrao no upstream. Para executa-los, consulte os requisitos e a matriz em `.github/workflows/maven.yml` e use `-DskipITs=false` no ambiente apropriado.
+Os testes de integracao ficam desativados por padrao. O CI principal em `.github/workflows/ci.yml` executa a formatacao, todos os testes unitarios, `forbiddenapis` e a suite cifrada `TunnelLoopbackIT` a cada push/PR na `main`.
 
 No Windows, selecione explicitamente o JDK 25 via `JAVA_HOME` se o Java padrao ainda for 11. A limpeza foi verificada com `clean verify`: 492 testes unitarios passaram; os 4 testes de tunelamento local tambem passaram. O alvo base do bytecode permanece Java 8; as variantes multi-release de criptografia mantidas seguem o upstream.
 
@@ -92,9 +92,10 @@ Os testes locais cobrem senha, chave publica, integridade de dados, EOF, quatro 
 
 - `origin`: https://github.com/TelksBr/vtunnel-ssh.git
 - `upstream`: https://github.com/mwiede/jsch.git
-- `codex/vpn-foundation`: base de desenvolvimento fixada em 2.28.7, acrescida desta documentacao.
-- `master`: referencia herdada do fork; nao representa necessariamente a versao usada pelo app.
+- `main`: branch principal do fork (contendo o historico linear de `2.28.7-vpn.1` ate a release atual).
+- Tags `2.28.7-vpn.X`: releases imutaveis publicadas no GitHub e embarcadas no app VTunnel.
+- Branches de feature (`feat/...` ou `fix/...`): criadas a partir de `main` apenas durante o desenvolvimento e removidas apos merge.
 
-Antes de incorporar atualizacoes upstream, revisar o diff, correcoes de seguranca e compatibilidade Android, e repetir os testes de regressao. Manter commits de otimizacao separados de atualizacoes upstream.
+Antes de incorporar atualizacoes do `upstream`, revisar o diff, correcoes de seguranca e compatibilidade Android, e repetir os testes de regressao. Manter commits de otimizacao separados de atualizacoes upstream.
 
-Os pacotes Java `com.jcraft.jsch` foram mantidos para facilitar a futura integracao com o app; as coordenadas Maven agora identificam o fork. Os workflows herdados ainda precisam de revisao antes de habilitar CI ou releases neste fork. A documentacao upstream arquivada descreve recursos da biblioteca original e nao o conjunto reduzido deste fork.
+Os pacotes Java `com.jcraft.jsch` foram mantidos para facilitar a integracao com o app; as coordenadas Maven identificam o fork. A documentacao upstream arquivada em [README.upstream.md](README.upstream.md) descreve recursos da biblioteca original e nao o conjunto reduzido deste fork.

@@ -1,0 +1,63 @@
+name: VTunnel SSH CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - '**.md'
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+
+      - name: Format, unit tests, package and forbiddenapis
+        run: ./mvnw -B formatter:validate impsort:check package forbiddenapis:check forbiddenapis:testCheck
+
+      - name: Set up Python for encrypted loopback integration tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install loopback test requirements
+        run: python -m pip install -r tools/requirements-test.txt
+
+      - name: Run TunnelLoopbackIT
+        run: |
+          READY=$(mktemp /tmp/vtunnel-ssh-ready.XXXXXX.json)
+          STOP=$(mktemp -u /tmp/vtunnel-ssh-stop.XXXXXX)
+          rm -f "$READY" "$STOP"
+          python tools/loopback_ssh.py \
+            --ready-file "$READY" \
+            --stop-file "$STOP" \
+            --small-window \
+            --duplex-window \
+            --receive-isolation &
+          PY_PID=$!
+          trap 'touch "$STOP"; wait "$PY_PID" 2>/dev/null || true; rm -f "$READY" "$STOP"' EXIT
+          for _ in $(seq 1 100); do
+            [ -f "$READY" ] && break
+            sleep 0.1
+          done
+          test -f "$READY"
+          export VTUNNEL_SSH_TEST_PORT=$(python -c "import json; print(json.load(open('$READY'))['port'])")
+          export VTUNNEL_SSH_TEST_PASSWORD=$(python -c "import json; print(json.load(open('$READY'))['password'])")
+          export VTUNNEL_SSH_TEST_SMALL_WINDOW=true
+          export VTUNNEL_SSH_TEST_DUPLEX=true
+          export VTUNNEL_SSH_TEST_RECEIVE_ISOLATION=true
+          ./mvnw -B failsafe:integration-test failsafe:verify -DskipITs=false -Dit.test=TunnelLoopbackIT
