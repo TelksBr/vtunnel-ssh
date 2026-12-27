@@ -71,6 +71,7 @@ final class SessionWriter {
     final ArrayDeque<QueuedFrame> frames = new ArrayDeque<>();
     int queuedBytes = 0;
     int deficit = 0;
+    int waiters = 0;
     boolean inActiveRing = false;
 
     ChannelQueue(Channel channel) {
@@ -141,32 +142,40 @@ final class SessionWriter {
           cq = new ChannelQueue(dataChannel);
           channelQueues.put(dataChannel, cq);
         }
-        while (!closed && failure == null && cq.queuedBytes >= channelQueueLimit) {
+        cq.waiters++;
+        try {
+          while (!closed && failure == null && cq.queuedBytes >= channelQueueLimit) {
+            if (dataChannel.close || !dataChannel.isConnected()) {
+              throw new IOException("channel is broken");
+            }
+            long waiting =
+                metrics != null ? metrics.begin(SessionFlowMetrics.Phase.WRITE_QUEUE_WAIT) : 0;
+            try {
+              queueLock.wait(50);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              throw new InterruptedIOException("interrupted while waiting for writer queue");
+            } finally {
+              if (metrics != null) {
+                metrics.end(SessionFlowMetrics.Phase.WRITE_QUEUE_WAIT, waiting);
+              }
+            }
+          }
+          throwIfFailedOrClosed();
           if (dataChannel.close || !dataChannel.isConnected()) {
             throw new IOException("channel is broken");
           }
-          long waiting =
-              metrics != null ? metrics.begin(SessionFlowMetrics.Phase.WRITE_QUEUE_WAIT) : 0;
-          try {
-            queueLock.wait(50);
-          } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new InterruptedIOException("interrupted while waiting for writer queue");
-          } finally {
-            if (metrics != null) {
-              metrics.end(SessionFlowMetrics.Phase.WRITE_QUEUE_WAIT, waiting);
-            }
+          cq.frames.addLast(frame);
+          cq.queuedBytes += frame.logicalSize;
+          if (!cq.inActiveRing) {
+            cq.inActiveRing = true;
+            activeChannels.addLast(cq);
           }
-        }
-        throwIfFailedOrClosed();
-        if (dataChannel.close || !dataChannel.isConnected()) {
-          throw new IOException("channel is broken");
-        }
-        cq.frames.addLast(frame);
-        cq.queuedBytes += frame.logicalSize;
-        if (!cq.inActiveRing) {
-          cq.inActiveRing = true;
-          activeChannels.addLast(cq);
+        } finally {
+          cq.waiters--;
+          if (cq.frames.isEmpty() && cq.waiters == 0 && !cq.inActiveRing) {
+            channelQueues.remove(dataChannel);
+          }
         }
       } else if (dataChannel != null && channelOrderedControl) {
         ChannelQueue cq = channelQueues.get(dataChannel);
@@ -326,7 +335,9 @@ final class SessionWriter {
       if (cq.frames.isEmpty()) {
         cq.inActiveRing = false;
         cq.deficit = 0;
-        channelQueues.remove(cq.channel);
+        if (cq.waiters == 0) {
+          channelQueues.remove(cq.channel);
+        }
         continue;
       }
       cq.deficit = Math.min(2 * DRR_QUANTUM, cq.deficit + DRR_QUANTUM);
@@ -338,7 +349,9 @@ final class SessionWriter {
         if (cq.frames.isEmpty()) {
           cq.inActiveRing = false;
           cq.deficit = 0;
-          channelQueues.remove(cq.channel);
+          if (cq.waiters == 0) {
+            channelQueues.remove(cq.channel);
+          }
         } else {
           // Rotate to tail after serving a frame so small interactive channels never starve.
           activeChannels.addLast(cq);

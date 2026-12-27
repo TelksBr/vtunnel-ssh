@@ -313,4 +313,69 @@ class SessionWriterPriorityAndFairnessTest {
       session.disconnect();
     }
   }
+
+  @Test
+  void blockedProducerResumingAfterCompleteDrainPreservesStrictPacketAndEofOrder()
+      throws Exception {
+    RecordingTransport transport = new RecordingTransport();
+    AsyncSession session = new AsyncSession(transport);
+    session.setConfig("session_writer_channel_queue_limit", "32768");
+    session.startAsyncWriter();
+    try {
+      ChannelDirectTCPIP c = channel(session, 55);
+      // Packet 0 blocks inside transport gate.
+      session.write(dataPacket(55, 1024), c, 1024);
+      assertTrue(transport.firstWriteEntered.await(2, TimeUnit.SECONDS));
+
+      // Fill channel queue past the 32 KiB limit so the next write blocks in queueLock.wait().
+      session.write(dataPacket(55, 20000), c, 20000);
+      session.write(dataPacket(55, 20000), c, 20000);
+
+      CountDownLatch producerEntered = new CountDownLatch(1);
+      CountDownLatch producerDone = new CountDownLatch(1);
+      java.util.concurrent.atomic.AtomicReference<Throwable> producerErr =
+          new java.util.concurrent.atomic.AtomicReference<>();
+      Thread producer = new Thread(() -> {
+        producerEntered.countDown();
+        try {
+          // Each frame has a distinct length so wire order is directly observable in Frame.length.
+          for (int i = 0; i < 6; i++) {
+            int payloadLen = 1000 + i * 256;
+            session.write(dataPacket(55, payloadLen), c, payloadLen);
+          }
+          c.eof();
+        } catch (Throwable t) {
+          producerErr.set(t);
+        } finally {
+          producerDone.countDown();
+        }
+      });
+      producer.start();
+      assertTrue(producerEntered.await(2, TimeUnit.SECONDS));
+      // Give producer time to enter queueLock.wait() on the full ChannelQueue.
+      Thread.sleep(40);
+
+      // Release transport so writer drains the 2x20KiB frames completely while producer wakes up.
+      transport.gate.countDown();
+      assertTrue(producerDone.await(5, TimeUnit.SECONDS));
+      assertEquals(null, producerErr.get());
+      awaitFrames(transport, 10);
+
+      assertEquals(10, transport.frames.size());
+      // Frames 3..8 must be strictly increasing payload lengths, followed by EOF at index 9.
+      for (int i = 0; i < 6; i++) {
+        Frame f = transport.frames.get(3 + i);
+        assertEquals(Session.SSH_MSG_CHANNEL_DATA, f.command);
+        if (i > 0) {
+          assertTrue(f.length > transport.frames.get(3 + i - 1).length,
+              "Channel frames reordered at index " + i);
+        }
+      }
+      assertEquals(Session.SSH_MSG_CHANNEL_EOF, transport.frames.get(9).command,
+          "EOF must arrive strictly after all channel DATA frames");
+    } finally {
+      transport.gate.countDown();
+      session.disconnect();
+    }
+  }
 }
