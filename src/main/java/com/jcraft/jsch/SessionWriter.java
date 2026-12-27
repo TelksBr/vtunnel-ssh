@@ -73,6 +73,7 @@ final class SessionWriter {
     int deficit = 0;
     int waiters = 0;
     boolean inActiveRing = false;
+    boolean notifyPending = false;
 
     ChannelQueue(Channel channel) {
       this.channel = channel;
@@ -113,6 +114,48 @@ final class SessionWriter {
   void signalKexStateChanged() {
     synchronized (queueLock) {
       queueLock.notifyAll();
+    }
+  }
+
+  boolean canAcceptNonBlocking(Channel dataChannel) throws Exception {
+    synchronized (queueLock) {
+      throwIfFailedOrClosed();
+      ChannelQueue cq = channelQueues.get(dataChannel);
+      if (cq != null && cq.queuedBytes >= channelQueueLimit) {
+        cq.notifyPending = true;
+        return false;
+      }
+      return true;
+    }
+  }
+
+  boolean tryEnqueueOwnedData(Packet ownedPacket, Channel dataChannel) throws Exception {
+    int cmd = ownedPacket.buffer.getCommand() & 0xff;
+    int index = ownedPacket.buffer.index;
+    QueuedFrame frame = new QueuedFrame(ownedPacket, cmd, index, null, false, false);
+
+    synchronized (queueLock) {
+      throwIfFailedOrClosed();
+      if (dataChannel.close || !dataChannel.isConnected()) {
+        throw new IOException("channel is broken");
+      }
+      ChannelQueue cq = channelQueues.get(dataChannel);
+      if (cq != null && cq.queuedBytes >= channelQueueLimit) {
+        cq.notifyPending = true;
+        return false;
+      }
+      if (cq == null) {
+        cq = new ChannelQueue(dataChannel);
+        channelQueues.put(dataChannel, cq);
+      }
+      cq.frames.addLast(frame);
+      cq.queuedBytes += frame.logicalSize;
+      if (!cq.inActiveRing) {
+        cq.inActiveRing = true;
+        activeChannels.addLast(cq);
+      }
+      queueLock.notifyAll();
+      return true;
     }
   }
 
@@ -293,24 +336,36 @@ final class SessionWriter {
     coalesceBuffer = grown;
   }
 
+  private Channel pendingWritableNotify = null;
+
   private QueuedFrame takeNextFrame(boolean blocking) {
+    QueuedFrame result = null;
+    Channel notifyChannel = null;
     synchronized (queueLock) {
       while (true) {
+        pendingWritableNotify = null;
         QueuedFrame next = pollNextLocked(session.isInKex());
+        notifyChannel = pendingWritableNotify;
+        pendingWritableNotify = null;
         if (next != null) {
-          return next;
+          result = next;
+          break;
         }
         if (!blocking || closed || failure != null) {
-          return null;
+          break;
         }
         try {
           queueLock.wait(50);
         } catch (InterruptedException e) {
           Thread.currentThread().interrupt();
-          return null;
+          break;
         }
       }
     }
+    if (notifyChannel != null) {
+      notifyChannel.notifyWritable();
+    }
+    return result;
   }
 
   private QueuedFrame pollNextLocked(boolean inKex) {
@@ -346,6 +401,10 @@ final class SessionWriter {
         cq.frames.pollFirst();
         cq.queuedBytes = Math.max(0, cq.queuedBytes - head.logicalSize);
         cq.deficit = Math.max(0, cq.deficit - head.logicalSize);
+        if (cq.notifyPending && cq.queuedBytes < channelQueueLimit) {
+          cq.notifyPending = false;
+          pendingWritableNotify = cq.channel;
+        }
         if (cq.frames.isEmpty()) {
           cq.inActiveRing = false;
           cq.deficit = 0;
@@ -366,6 +425,7 @@ final class SessionWriter {
   }
 
   private void failAll(Exception error) {
+    List<Channel> toNotify = null;
     synchronized (queueLock) {
       if (failure == null) {
         failure = error;
@@ -375,7 +435,14 @@ final class SessionWriter {
         f.completed = true;
       }
       controlQueue.clear();
+      if (!channelQueues.isEmpty()) {
+        toNotify = new ArrayList<>(channelQueues.size());
+      }
       for (ChannelQueue cq : channelQueues.values()) {
+        if (cq.notifyPending) {
+          cq.notifyPending = false;
+          toNotify.add(cq.channel);
+        }
         for (QueuedFrame f : cq.frames) {
           f.error = error;
           f.completed = true;
@@ -387,10 +454,16 @@ final class SessionWriter {
       activeChannels.clear();
       queueLock.notifyAll();
     }
+    if (toNotify != null) {
+      for (Channel ch : toNotify) {
+        ch.notifyWritable();
+      }
+    }
   }
 
   void close() {
     Thread toStop;
+    List<Channel> toNotify = null;
     synchronized (queueLock) {
       closed = true;
       toStop = writerThread;
@@ -399,7 +472,14 @@ final class SessionWriter {
         f.completed = true;
       }
       controlQueue.clear();
+      if (!channelQueues.isEmpty()) {
+        toNotify = new ArrayList<>(channelQueues.size());
+      }
       for (ChannelQueue cq : channelQueues.values()) {
+        if (cq.notifyPending) {
+          cq.notifyPending = false;
+          toNotify.add(cq.channel);
+        }
         for (QueuedFrame f : cq.frames) {
           f.completed = true;
         }
@@ -409,6 +489,11 @@ final class SessionWriter {
       channelQueues.clear();
       activeChannels.clear();
       queueLock.notifyAll();
+    }
+    if (toNotify != null) {
+      for (Channel ch : toNotify) {
+        ch.notifyWritable();
+      }
     }
     if (toStop != null && toStop != Thread.currentThread()) {
       toStop.interrupt();

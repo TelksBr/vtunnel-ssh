@@ -186,7 +186,7 @@ public class JSch {
     config.put("aes256-cbc", "com.jcraft.jsch.jce.AES256CBC");
     config.put("rijndael-cbc@lysator.liu.se", "com.jcraft.jsch.jce.AES256CBC");
 
-    config.put("chacha20-poly1305@openssh.com", "com.jcraft.jsch.bc.ChaCha20Poly1305");
+    config.put("chacha20-poly1305@openssh.com", "com.jcraft.jsch.jce.ChaCha20Poly1305");
     config.put("cast128-cbc", "com.jcraft.jsch.bc.CAST128CBC");
     config.put("cast128-ctr", "com.jcraft.jsch.bc.CAST128CTR");
     config.put("twofish128-cbc", "com.jcraft.jsch.bc.Twofish128CBC");

@@ -84,6 +84,7 @@ public abstract class Channel {
   private int receiveCapacity, receiveBuffered, receiveConsumed;
   private boolean receiveEnded;
   private boolean receiveAllocated;
+  private volatile ChannelWritableListener writableListener;
 
   int notifyme = 0;
 
@@ -476,10 +477,58 @@ public abstract class Channel {
     this.rwsize = foo;
   }
 
-  synchronized void addRemoteWindowSize(long foo) {
-    this.rwsize += foo;
-    if (notifyme > 0)
-      notifyAll();
+  public long getRemoteWindowSize() {
+    return this.rwsize;
+  }
+
+  public void setWritableListener(ChannelWritableListener listener) {
+    this.writableListener = listener;
+  }
+
+  void notifyWritable() {
+    ChannelWritableListener listener = this.writableListener;
+    if (listener != null) {
+      listener.onChannelWritable(this);
+    }
+  }
+
+  /**
+   * Attempts to enqueue up to {@code length} bytes of {@code SSH_MSG_CHANNEL_DATA} without blocking
+   * on remote window exhaustion, per-channel async writer backpressure, or session rekey.
+   *
+   * @return number of bytes accepted (in {@code [0, length]}). {@code 0} indicates temporary
+   *         backpressure; callers should wait for {@link #setWritableListener} before retrying.
+   * @throws IOException if the channel or underlying session is closed or broken.
+   */
+  public int tryWriteData(byte[] buf, int offset, int length) throws IOException {
+    Session _session;
+    try {
+      _session = getSession();
+    } catch (JSchException e) {
+      throw new IOException("session is not available", e);
+    }
+    return _session.tryWriteChannelData(this, buf, offset, length);
+  }
+
+  /**
+   * Sends {@code SSH_MSG_CHANNEL_EOF} without closing the remote-to-local receive direction (RFC
+   * 4254 half-close).
+   */
+  public void sendEof() {
+    eof();
+  }
+
+  void addRemoteWindowSize(long foo) {
+    boolean becamePositive;
+    synchronized (this) {
+      this.rwsize += foo;
+      becamePositive = this.rwsize > 0;
+      if (notifyme > 0)
+        notifyAll();
+    }
+    if (becamePositive) {
+      notifyWritable();
+    }
   }
 
   void setRemotePacketSize(int foo) {
@@ -761,6 +810,8 @@ public abstract class Channel {
       }
     } catch (Exception e) {
       // e.printStackTrace();
+    } finally {
+      notifyWritable();
     }
   }
 

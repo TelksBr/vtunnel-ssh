@@ -1354,6 +1354,9 @@ public class Session {
     if (writer != null) {
       writer.signalKexStateChanged();
     }
+    for (Channel c : channels.values()) {
+      c.notifyWritable();
+    }
   }
 
   private void waitForRekey(long timeoutMs, SessionFlowMetrics metrics, boolean checkPrompt)
@@ -1991,13 +1994,121 @@ public class Session {
     write(packet, null);
   }
 
+  int tryWriteChannelData(Channel c, byte[] buf, int offset, int length) throws IOException {
+    if (buf == null) {
+      throw new NullPointerException("buf");
+    }
+    if (offset < 0 || length < 0 || offset > buf.length - length) {
+      throw new IndexOutOfBoundsException();
+    }
+    if (c.close || !c.isConnected()) {
+      throw new IOException("channel is broken");
+    }
+    if (length == 0 || in_kex) {
+      return 0;
+    }
+    int maxPayload = c.rmpsize - 14 - getBufferMargin();
+    if (maxPayload <= 0) {
+      return 0;
+    }
+
+    SessionWriter writer = this.asyncWriter;
+    if (writer != null) {
+      try {
+        if (!writer.canAcceptNonBlocking(c)) {
+          return 0;
+        }
+      } catch (IOException e) {
+        throw e;
+      } catch (Exception e) {
+        throw new IOException(e.toString(), e);
+      }
+    }
+
+    int toSend;
+    int recipient;
+    synchronized (c) {
+      if (c.close || !c.isConnected()) {
+        throw new IOException("channel is broken");
+      }
+      if (in_kex || c.rwsize <= 0) {
+        return 0;
+      }
+      toSend = (int) Math.min(length, Math.min((long) maxPayload, c.rwsize));
+      c.rwsize -= toSend;
+      recipient = c.getRecipient();
+    }
+
+    int margin = Math.max(128, getBufferMargin() + 64);
+    Buffer buffer = new Buffer(new byte[14 + toSend + margin]);
+    Packet packet = new Packet(buffer);
+    packet.reset();
+    buffer.putByte((byte) SSH_MSG_CHANNEL_DATA);
+    buffer.putInt(recipient);
+    buffer.putInt(toSend);
+    System.arraycopy(buf, offset, buffer.buffer, 14, toSend);
+    buffer.skip(toSend);
+
+    SessionFlowMetrics metrics = flowMetrics;
+    if (metrics != null) {
+      metrics.requested(toSend);
+    }
+
+    if (writer != null) {
+      boolean enqueued;
+      try {
+        enqueued = writer.tryEnqueueOwnedData(packet, c);
+      } catch (IOException e) {
+        restoreRemoteWindow(c, toSend);
+        throw e;
+      } catch (Exception e) {
+        restoreRemoteWindow(c, toSend);
+        throw new IOException(e.toString(), e);
+      }
+      if (!enqueued) {
+        restoreRemoteWindow(c, toSend);
+        return 0;
+      }
+      return toSend;
+    }
+
+    try {
+      synchronized (c.sendLock) {
+        if (c.close || !c.isConnected()) {
+          restoreRemoteWindow(c, toSend);
+          throw new IOException("channel is broken");
+        }
+        _writeSync(packet, null);
+      }
+      return toSend;
+    } catch (IOException e) {
+      throw e;
+    } catch (Exception e) {
+      throw new IOException(e.toString(), e);
+    }
+  }
+
+  private static void restoreRemoteWindow(Channel c, int amount) {
+    synchronized (c) {
+      c.rwsize += amount;
+      if (c.notifyme > 0) {
+        c.notifyAll();
+      }
+    }
+  }
+
   void writeChannelControl(Packet packet, Channel channel) throws Exception {
+    SessionWriter writer = this.asyncWriter;
+    if (writer != null) {
+      writer.enqueue(packet, channel, null, true);
+      return;
+    }
     SessionFlowMetrics metrics = flowMetrics;
     long t = getTimeout();
     while (in_kex) {
       waitForRekey(t, metrics, true);
     }
-    _write(packet, channel, null, true);
+    _writeSync(packet, null);
   }
 
   // Receive-window updates must not wait behind a data writer waiting for peer credit.

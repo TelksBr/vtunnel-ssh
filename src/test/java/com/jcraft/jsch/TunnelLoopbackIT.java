@@ -393,6 +393,112 @@ class TunnelLoopbackIT {
   }
 
   @Test
+  void nonBlockingTryWriteAndSendEofAcross16ThreadlessChannels() throws Exception {
+    Session session = connect(false, "aes128-gcm@openssh.com");
+    int count = 16;
+    byte[][] payloads = new byte[count][];
+    ChannelDirectTCPIP[] channels = new ChannelDirectTCPIP[count];
+    InputStream[] inputs = new InputStream[count];
+    int[] sent = new int[count];
+    Object wakeupMonitor = new Object();
+    try {
+      for (int i = 0; i < count; i++) {
+        payloads[i] = new byte[128 * 1024];
+        new Random(900 + i).nextBytes(payloads[i]);
+        ChannelDirectTCPIP ch = (ChannelDirectTCPIP) session.openChannel("direct-tcpip");
+        ch.setHost("echo.vtunnel.test");
+        ch.setPort(7);
+        ch.setLocalWindowSizeMax(512 * 1024);
+        ch.setLocalWindowSize(512 * 1024);
+        inputs[i] = ch.getInputStream();
+        ch.setWritableListener(c -> {
+          synchronized (wakeupMonitor) {
+            wakeupMonitor.notifyAll();
+          }
+        });
+        ch.connect(5000);
+        channels[i] = ch;
+      }
+
+      // Verify zero DirectTCPIP threads were spawned when no InputStream is attached.
+      for (Thread t : Thread.getAllStackTraces().keySet()) {
+        assertTrue(!t.getName().startsWith("DirectTCPIP thread "),
+            "Threadless direct-tcpip must not spawn DirectTCPIP thread: " + t.getName());
+      }
+
+      // Single upload pump driving all 16 channels non-blockingly while readers drain echoes.
+      ExecutorService readers = Executors.newFixedThreadPool(4);
+      List<Future<?>> readFutures = new ArrayList<>();
+      for (int i = 0; i < count; i++) {
+        final int idx = i;
+        readFutures.add(readers.submit(() -> {
+          byte[] actual = new byte[payloads[idx].length];
+          int off = 0;
+          while (off < actual.length) {
+            int n = inputs[idx].read(actual, off, actual.length - off);
+            if (n < 0) {
+              throw new AssertionError("Truncated echo on channel " + idx);
+            }
+            off += n;
+          }
+          assertArrayEquals(payloads[idx], actual);
+          assertEquals(-1, inputs[idx].read(), "Remote EOF must arrive after sendEof");
+          return null;
+        }));
+      }
+
+      try {
+        int completedUploads = 0;
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        while (completedUploads < count) {
+          assertTrue(System.nanoTime() < deadline, "Timed out pumping non-blocking uploads");
+          boolean madeProgress = false;
+          for (int i = 0; i < count; i++) {
+            if (sent[i] >= payloads[i].length) {
+              continue;
+            }
+            int remaining = payloads[i].length - sent[i];
+            int n = channels[i].tryWriteData(payloads[i], sent[i], Math.min(32768, remaining));
+            if (n > 0) {
+              sent[i] += n;
+              madeProgress = true;
+              if (sent[i] == payloads[i].length) {
+                channels[i].sendEof();
+                completedUploads++;
+              }
+            }
+          }
+          if (!madeProgress) {
+            synchronized (wakeupMonitor) {
+              wakeupMonitor.wait(25);
+            }
+          }
+        }
+        for (Future<?> f : readFutures) {
+          f.get(15, TimeUnit.SECONDS);
+        }
+      } finally {
+        readers.shutdownNow();
+      }
+    } finally {
+      for (InputStream in : inputs) {
+        if (in != null) {
+          try {
+            in.close();
+          } catch (IOException ignored) {
+          }
+        }
+      }
+      for (ChannelDirectTCPIP ch : channels) {
+        if (ch != null) {
+          ch.disconnect();
+        }
+      }
+      session.disconnect();
+    }
+  }
+
+  @Test
   void rejectedDestinationDoesNotBreakSession() throws Exception {
     Session session = connect(false);
     ChannelDirectTCPIP rejected = (ChannelDirectTCPIP) session.openChannel("direct-tcpip");
