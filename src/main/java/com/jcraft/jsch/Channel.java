@@ -599,6 +599,19 @@ public abstract class Channel {
       session.releaseReceiveMemory(bytes);
   }
 
+  byte[] acquireReceiveSegment() {
+    Session _session = this.session;
+    return _session != null ? _session.acquireReceiveSegment()
+        : new byte[ChannelReceiveBuffer.SEGMENT];
+  }
+
+  void releaseReceiveSegment(byte[] segment) {
+    Session _session = this.session;
+    if (_session != null && segment != null) {
+      _session.releaseReceiveSegment(segment);
+    }
+  }
+
   void consumeReceiveBytes(int count) throws IOException {
     synchronized (receiveCreditLock) {
       int adjustment = 0;

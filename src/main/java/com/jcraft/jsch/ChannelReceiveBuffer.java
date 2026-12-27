@@ -28,12 +28,20 @@ final class ChannelReceiveBuffer extends InputStream {
     int needed = (int) (Math.max(0L, (long) length - free + SEGMENT - 1) / SEGMENT);
     long allocation = (long) needed * SEGMENT;
     channel.reserveReceiveSegments(allocation);
-    byte[][] allocated;
+    byte[][] allocated = null;
+    int acquired = 0;
     try {
       allocated = needed == 0 ? null : new byte[needed][];
-      for (int i = 0; i < needed; i++)
-        allocated[i] = new byte[SEGMENT];
+      for (int i = 0; i < needed; i++) {
+        allocated[i] = channel.acquireReceiveSegment();
+        acquired++;
+      }
     } catch (OutOfMemoryError error) {
+      if (allocated != null) {
+        for (int i = 0; i < acquired; i++) {
+          channel.releaseReceiveSegment(allocated[i]);
+        }
+      }
       channel.releaseReceiveSegments(allocation);
       throw new IOException("SSH receive allocation failed", error);
     }
@@ -56,9 +64,12 @@ final class ChannelReceiveBuffer extends InputStream {
 
   synchronized void end() {
     ended = true;
-    if (spare != null)
+    if (spare != null) {
+      byte[] dropped = spare;
+      spare = null;
       channel.releaseReceiveSegments(SEGMENT);
-    spare = null;
+      channel.releaseReceiveSegment(dropped);
+    }
     notifyAll();
   }
 
@@ -78,8 +89,14 @@ final class ChannelReceiveBuffer extends InputStream {
   private void clear() {
     long allocated = allocatedBytes();
     size = head = tail = 0;
-    segments.clear();
-    spare = null;
+    while (!segments.isEmpty()) {
+      channel.releaseReceiveSegment(segments.removeFirst());
+    }
+    if (spare != null) {
+      byte[] dropped = spare;
+      spare = null;
+      channel.releaseReceiveSegment(dropped);
+    }
     channel.releaseReceiveSegments(allocated);
   }
 
@@ -127,12 +144,15 @@ final class ChannelReceiveBuffer extends InputStream {
           head = 0;
           if (segments.isEmpty()) {
             tail = 0;
-            if (!ended)
+            if (!ended) {
               spare = consumed;
-            else
+            } else {
               channel.releaseReceiveSegments(SEGMENT);
+              channel.releaseReceiveSegment(consumed);
+            }
           } else {
             channel.releaseReceiveSegments(SEGMENT);
+            channel.releaseReceiveSegment(consumed);
           }
         }
       }

@@ -175,6 +175,7 @@ public class Session {
   private final Object kexLock = new Object();
   private PaddingRandom paddingRandom;
   private volatile SessionWriter asyncWriter;
+  private volatile SegmentPool receiveSegmentPool;
   private volatile SocketConfigurer socketConfigurer;
   private final CopyOnWriteArrayList<SessionDisconnectListener> disconnectListeners =
       new CopyOnWriteArrayList<>();
@@ -2160,6 +2161,39 @@ public class Session {
     return reservedReceiveMemory;
   }
 
+  private SegmentPool getReceiveSegmentPool() {
+    SegmentPool pool = this.receiveSegmentPool;
+    if (pool == null) {
+      long limit = SegmentPool.DEFAULT_LIMIT_BYTES;
+      String configured = getConfig("channel_receive_pool_limit");
+      if (configured != null) {
+        try {
+          limit = Long.parseLong(configured.trim());
+        } catch (NumberFormatException ignored) {
+        }
+      }
+      pool = new SegmentPool(limit);
+      this.receiveSegmentPool = pool;
+    }
+    return pool;
+  }
+
+  byte[] acquireReceiveSegment() {
+    return getReceiveSegmentPool().acquire();
+  }
+
+  void releaseReceiveSegment(byte[] segment) {
+    SegmentPool pool = this.receiveSegmentPool;
+    if (pool != null) {
+      pool.release(segment);
+    }
+  }
+
+  int receiveSegmentPoolCount() {
+    SegmentPool pool = this.receiveSegmentPool;
+    return pool == null ? 0 : pool.pooledCount();
+  }
+
   void sendChannelReceiveCredit(Channel channel, int bytes) throws Exception {
     Buffer buffer = new Buffer(100 + getBufferMargin());
     Packet packet = new Packet(buffer);
@@ -2616,6 +2650,10 @@ public class Session {
     if (paddingRandom != null) {
       paddingRandom.clear();
       paddingRandom = null;
+    }
+    SegmentPool pool = this.receiveSegmentPool;
+    if (pool != null) {
+      pool.clear();
     }
     l.lock();
     try {

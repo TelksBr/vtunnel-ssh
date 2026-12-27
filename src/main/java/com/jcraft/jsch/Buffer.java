@@ -79,26 +79,21 @@ public class Buffer {
   }
 
   public void putInt(int val) {
-    tmp[0] = (byte) (val >>> 24);
-    tmp[1] = (byte) (val >>> 16);
-    tmp[2] = (byte) (val >>> 8);
-    tmp[3] = (byte) (val);
-    System.arraycopy(tmp, 0, buffer, index, 4);
-    index += 4;
+    buffer[index++] = (byte) (val >>> 24);
+    buffer[index++] = (byte) (val >>> 16);
+    buffer[index++] = (byte) (val >>> 8);
+    buffer[index++] = (byte) (val);
   }
 
   public void putLong(long val) {
-    tmp[0] = (byte) (val >>> 56);
-    tmp[1] = (byte) (val >>> 48);
-    tmp[2] = (byte) (val >>> 40);
-    tmp[3] = (byte) (val >>> 32);
-    System.arraycopy(tmp, 0, buffer, index, 4);
-    tmp[0] = (byte) (val >>> 24);
-    tmp[1] = (byte) (val >>> 16);
-    tmp[2] = (byte) (val >>> 8);
-    tmp[3] = (byte) (val);
-    System.arraycopy(tmp, 0, buffer, index + 4, 4);
-    index += 8;
+    buffer[index++] = (byte) (val >>> 56);
+    buffer[index++] = (byte) (val >>> 48);
+    buffer[index++] = (byte) (val >>> 40);
+    buffer[index++] = (byte) (val >>> 32);
+    buffer[index++] = (byte) (val >>> 24);
+    buffer[index++] = (byte) (val >>> 16);
+    buffer[index++] = (byte) (val >>> 8);
+    buffer[index++] = (byte) (val);
   }
 
   void skip(int n) {

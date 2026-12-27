@@ -27,7 +27,7 @@
 package com.jcraft.jsch.bc;
 
 import com.jcraft.jsch.Cipher;
-import java.nio.ByteBuffer;
+import java.util.Arrays;
 import javax.crypto.AEADBadTagException;
 import org.bouncycastle.crypto.engines.ChaChaEngine;
 import org.bouncycastle.crypto.macs.Poly1305;
@@ -46,6 +46,9 @@ public class ChaCha20Poly1305 implements Cipher {
   private KeyParameter K_2_spec;
   private int mode;
   private Poly1305 poly1305;
+  private final byte[] nonce = new byte[8];
+  private final byte[] polyKey = new byte[64];
+  private final byte[] expectedTag = new byte[tagsize];
 
   @Override
   public int getIVSize() {
@@ -92,17 +95,24 @@ public class ChaCha20Poly1305 implements Cipher {
 
   @Override
   public void update(int foo) throws Exception {
-    ByteBuffer nonce = ByteBuffer.allocate(8);
-    nonce.putLong(0, foo);
-    header_cipher.init(this.mode == ENCRYPT_MODE,
-        new ParametersWithIV(K_1_spec, nonce.array(), 0, nonce.array().length));
-    main_cipher.init(this.mode == ENCRYPT_MODE,
-        new ParametersWithIV(K_2_spec, nonce.array(), 0, nonce.array().length));
-    // Trying to reinit the cipher again with same nonce results in InvalidKeyException
-    // So just read entire first 64-byte block, which should increment global counter from 0->1
-    byte[] poly_key = new byte[64];
-    main_cipher.processBytes(poly_key, 0, poly_key.length, poly_key, 0);
-    poly1305.init(new KeyParameter(poly_key, 0, 32));
+    long seq = foo;
+    nonce[0] = (byte) (seq >>> 56);
+    nonce[1] = (byte) (seq >>> 48);
+    nonce[2] = (byte) (seq >>> 40);
+    nonce[3] = (byte) (seq >>> 32);
+    nonce[4] = (byte) (seq >>> 24);
+    nonce[5] = (byte) (seq >>> 16);
+    nonce[6] = (byte) (seq >>> 8);
+    nonce[7] = (byte) seq;
+    ParametersWithIV headerParams = new ParametersWithIV(K_1_spec, nonce, 0, nonce.length);
+    ParametersWithIV mainParams = new ParametersWithIV(K_2_spec, nonce, 0, nonce.length);
+    header_cipher.init(this.mode == ENCRYPT_MODE, headerParams);
+    main_cipher.init(this.mode == ENCRYPT_MODE, mainParams);
+    // Read first 64-byte block so counter advances from 0 -> 1 without re-init.
+    Arrays.fill(polyKey, (byte) 0);
+    main_cipher.processBytes(polyKey, 0, polyKey.length, polyKey, 0);
+    poly1305.init(new KeyParameter(polyKey, 0, 32));
+    Arrays.fill(polyKey, (byte) 0);
   }
 
   @Override
@@ -115,16 +125,13 @@ public class ChaCha20Poly1305 implements Cipher {
   @Override
   public void doFinal(byte[] foo, int s1, int len, byte[] bar, int s2) throws Exception {
     if (this.mode == DECRYPT_MODE) {
-      byte[] actual_tag = new byte[tagsize];
-      System.arraycopy(foo, len, actual_tag, 0, tagsize);
-      byte[] expected_tag = new byte[tagsize];
       if (s1 < 0) {
         poly1305.update(foo, s1 + 4, len);
       } else {
         poly1305.update(foo, s1, len);
       }
-      poly1305.doFinal(expected_tag, 0);
-      if (!arraysequals(actual_tag, expected_tag)) {
+      poly1305.doFinal(expectedTag, 0);
+      if (!arrayRegionEquals(foo, len, expectedTag, 0, tagsize)) {
         throw new AEADBadTagException("Tag mismatch");
       }
     }
@@ -156,12 +163,10 @@ public class ChaCha20Poly1305 implements Cipher {
     return true;
   }
 
-  private static boolean arraysequals(byte[] a, byte[] b) {
-    if (a.length != b.length)
-      return false;
+  private static boolean arrayRegionEquals(byte[] a, int aOff, byte[] b, int bOff, int len) {
     int res = 0;
-    for (int i = 0; i < a.length; i++) {
-      res |= a[i] ^ b[i];
+    for (int i = 0; i < len; i++) {
+      res |= a[aOff + i] ^ b[bOff + i];
     }
     return res == 0;
   }
