@@ -441,16 +441,35 @@ public abstract class Channel {
     }
   }
 
-  void setLocalWindowSizeMax(int foo) {
+  static final int MIN_LOCAL_PACKET_SIZE = 4096;
+  static final int MAX_LOCAL_PACKET_SIZE = 32768;
+
+  public void setLocalWindowSizeMax(int foo) {
     this.lwsize_max = foo;
   }
 
-  void setLocalWindowSize(int foo) {
+  public int getLocalWindowSizeMax() {
+    return this.lwsize_max;
+  }
+
+  public void setLocalWindowSize(int foo) {
     this.lwsize = foo;
   }
 
-  void setLocalPacketSize(int foo) {
+  public int getLocalWindowSize() {
+    return this.lwsize;
+  }
+
+  public void setLocalPacketSize(int foo) {
+    if (foo < MIN_LOCAL_PACKET_SIZE || foo > MAX_LOCAL_PACKET_SIZE) {
+      throw new IllegalArgumentException("Local packet size must be between "
+          + MIN_LOCAL_PACKET_SIZE + " and " + MAX_LOCAL_PACKET_SIZE + ": " + foo);
+    }
     this.lmpsize = foo;
+  }
+
+  public int getLocalPacketSize() {
+    return this.lmpsize;
   }
 
   synchronized void setRemoteWindowSize(long foo) {

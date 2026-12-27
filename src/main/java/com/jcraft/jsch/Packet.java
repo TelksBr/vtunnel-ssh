@@ -46,6 +46,10 @@ class Packet {
   }
 
   void padding(int bsize, boolean includePktLen) {
+    padding(bsize, includePktLen, null);
+  }
+
+  void padding(int bsize, boolean includePktLen, Random paddingRandom) {
     int len = buffer.index;
     if (!includePktLen) {
       len -= 4;
@@ -64,15 +68,14 @@ class Packet {
     ba4[3] = (byte) (len);
     System.arraycopy(ba4, 0, buffer.buffer, 0, 4);
     buffer.buffer[4] = (byte) pad;
-    synchronized (random) {
-      random.fill(buffer.buffer, buffer.index, pad);
+    if (paddingRandom != null) {
+      paddingRandom.fill(buffer.buffer, buffer.index, pad);
+    } else {
+      synchronized (random) {
+        random.fill(buffer.buffer, buffer.index, pad);
+      }
     }
     buffer.skip(pad);
-    // buffer.putPad(pad);
-    /*
-     * for(int i=0; i<buffer.index; i++){
-     * System.err.print(Integer.toHexString(buffer.buffer[i]&0xff)+":"); } System.err.println("");
-     */
   }
 
   int shift(int len, int bsize, int mac) {

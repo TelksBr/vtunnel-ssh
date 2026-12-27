@@ -32,8 +32,9 @@ import java.io.OutputStream;
 public class ChannelDirectTCPIP extends Channel {
 
   private static final int LOCAL_WINDOW_SIZE_MAX = 0x20000;
-  private static final int LOCAL_MAXIMUM_PACKET_SIZE = 0x4000;
+  private static final int LOCAL_MAXIMUM_PACKET_SIZE = 0x8000;
   private static final byte[] _type = Util.str2byte("direct-tcpip");
+  private boolean localPacketSizeExplicit = false;
   String host;
   int port;
 
@@ -54,6 +55,26 @@ public class ChannelDirectTCPIP extends Channel {
   }
 
   @Override
+  public void setLocalPacketSize(int foo) {
+    super.setLocalPacketSize(foo);
+    this.localPacketSizeExplicit = true;
+  }
+
+  @Override
+  void setSession(Session session) {
+    super.setSession(session);
+    if (session != null && !localPacketSizeExplicit) {
+      String configured = session.getConfig("channel_local_packet_size");
+      if (configured != null) {
+        try {
+          super.setLocalPacketSize(Integer.parseInt(configured.trim()));
+        } catch (IllegalArgumentException ignored) {
+        }
+      }
+    }
+  }
+
+  @Override
   public void connect(int connectTimeout) throws JSchException {
     this.connectTimeout = connectTimeout;
     try {
@@ -62,7 +83,11 @@ public class ChannelDirectTCPIP extends Channel {
         throw new JSchException("session is down");
       }
 
+      boolean syncOpen = !"no".equals(_session.getConfig("direct_tcpip_sync_open"));
       if (io.in != null) {
+        if (syncOpen) {
+          sendChannelOpen();
+        }
         thread = _session.getThreadFactory().newThread(this::run);
         thread.setName("DirectTCPIP thread " + _session.getHost());
         if (_session.daemon_thread) {
@@ -86,13 +111,15 @@ public class ChannelDirectTCPIP extends Channel {
 
   @Override
   void run() {
-
+    Session _session = null;
     try {
-      sendChannelOpen();
+      if (!connected) {
+        sendChannelOpen();
+      }
 
+      _session = getSession();
       Buffer buf = new Buffer(rmpsize);
       Packet packet = new Packet(buf);
-      Session _session = getSession();
       int i = 0;
 
       while (isConnected() && thread != null && io != null && io.in != null) {
@@ -113,17 +140,21 @@ public class ChannelDirectTCPIP extends Channel {
         }
       }
     } catch (Exception e) {
-      // Whenever an exception is thrown by sendChannelOpen(),
-      // 'connected' is false.
-      if (!connected) {
-        connected = true;
-      }
       disconnect();
+      if (io != null) {
+        io.close();
+      }
       return;
     }
 
     eof();
-    disconnect();
+    boolean halfClose =
+        _session == null || !"no".equals(_session.getConfig("direct_tcpip_half_close"));
+    if (!halfClose || eof_remote || close) {
+      disconnect();
+    } else {
+      thread = null;
+    }
   }
 
   @Override

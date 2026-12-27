@@ -26,6 +26,7 @@
 
 package com.jcraft.jsch;
 
+import java.io.BufferedInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
@@ -40,6 +41,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Properties;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
@@ -139,8 +141,12 @@ public class Session {
 
   private volatile boolean isAuthed = false;
 
+  private static final int DEFAULT_TRANSPORT_READ_BUFFER_SIZE = 65536;
+
   private Thread connectThread = null;
   private Object lock = new Object();
+  private final Object kexLock = new Object();
+  private PaddingRandom paddingRandom;
 
 
   InputStream in = null;
@@ -187,7 +193,7 @@ public class Session {
   private ThreadFactory threadFactory = Thread::new;
 
   private boolean disconnectingChannels = false;
-  private final List<Channel> channels = new ArrayList<>();
+  private final ConcurrentHashMap<Integer, Channel> channels = new ConcurrentHashMap<>();
   private final ReadWriteLock channelsLock = new ReentrantReadWriteLock();
 
   Session(JSch jsch, String username, String host, int port) throws JSchException {
@@ -252,12 +258,12 @@ public class Session {
         }
         // if(timeout>0){ socket.setSoTimeout(timeout); }
         socket.setTcpNoDelay(true);
-        io.setInputStream(in);
+        io.setInputStream(wrapTransportInput(in));
         io.setOutputStream(out);
       } else {
         synchronized (proxy) {
           proxy.connect(socket_factory, host, port, connectTimeout);
-          io.setInputStream(proxy.getInputStream());
+          io.setInputStream(wrapTransportInput(proxy.getInputStream()));
           io.setOutputStream(proxy.getOutputStream());
           socket = proxy.getSocket();
         }
@@ -341,7 +347,7 @@ public class Session {
 
       buf = read(buf);
       if (buf.getCommand() != SSH_MSG_KEXINIT) {
-        in_kex = false;
+        exitKex();
         throw new JSchException("invalid protocol: " + buf.getCommand());
       }
 
@@ -358,11 +364,11 @@ public class Session {
           boolean result = kex.next(buf);
           if (!result) {
             // System.err.println("verify: "+result);
-            in_kex = false;
+            exitKex();
             throw new JSchException("verify: " + result);
           }
         } else {
-          in_kex = false;
+          exitKex();
           throw new JSchException("invalid protocol(kex): " + buf.getCommand());
         }
         if (kex.getState() == KeyExchange.STATE_END) {
@@ -377,7 +383,7 @@ public class Session {
         in_prompt = false;
         kex_start_time += (System.currentTimeMillis() - tmp);
       } catch (JSchException ee) {
-        in_kex = false;
+        exitKex();
         in_prompt = false;
         throw ee;
       }
@@ -396,7 +402,7 @@ public class Session {
         receive_newkeys(buf, kex);
         initialKex = false;
       } else {
-        in_kex = false;
+        exitKex();
         throw new JSchException("invalid protocol(newkeys): " + buf.getCommand());
       }
 
@@ -558,7 +564,7 @@ public class Session {
         }
       }
     } catch (Exception e) {
-      in_kex = false;
+      exitKex();
       try {
         if (isConnected) {
           String message = e.toString();
@@ -1194,7 +1200,7 @@ public class Session {
     boolean isAEAD = (c2scipher != null && c2scipher.isAEAD());
     boolean isEtM =
         (!isChaCha20 && !isAEAD && c2scipher != null && c2smac != null && c2smac.isEtM());
-    packet.padding(bsize, !(isChaCha20 || isAEAD || isEtM));
+    packet.padding(bsize, !(isChaCha20 || isAEAD || isEtM), getPaddingRandom());
 
     byte[] buf = packet.buffer.buffer;
     if (isChaCha20) {
@@ -1236,19 +1242,69 @@ public class Session {
   private int s2ccipher_size = 8;
   private int c2scipher_size = 8;
 
-  private Channel getChannelById(int id) {
-    Lock l = channelsLock.readLock();
-    l.lock();
+  InputStream wrapTransportInput(InputStream input) {
+    if (input == null || input instanceof BufferedInputStream) {
+      return input;
+    }
+    int bufferSize = DEFAULT_TRANSPORT_READ_BUFFER_SIZE;
+    String configured = getConfig("transport_read_buffer_size");
+    if (configured != null) {
+      try {
+        bufferSize = Integer.parseInt(configured.trim());
+      } catch (NumberFormatException ignored) {
+      }
+    }
+    if (bufferSize <= 0) {
+      return input;
+    }
+    return new BufferedInputStream(input, bufferSize);
+  }
+
+  private Random getPaddingRandom() {
+    Random current = Session.random;
+    if (current == null) {
+      return null;
+    }
+    PaddingRandom cached = this.paddingRandom;
+    if (cached == null || cached.source() != current) {
+      cached = new PaddingRandom(current);
+      this.paddingRandom = cached;
+    }
+    return cached;
+  }
+
+  void exitKex() {
+    synchronized (kexLock) {
+      in_kex = false;
+      kexLock.notifyAll();
+    }
+  }
+
+  private void waitForRekey(long timeoutMs, SessionFlowMetrics metrics, boolean checkPrompt)
+      throws Exception {
+    if (timeoutMs > 0L && (System.currentTimeMillis() - kex_start_time) > timeoutMs
+        && (!checkPrompt || !in_prompt)) {
+      throw new JSchException("timeout in waiting for rekeying process.");
+    }
+    long waiting = metrics != null ? metrics.begin(SessionFlowMetrics.Phase.REKEY_WAIT) : 0;
     try {
-      for (Channel c : channels) {
-        if (c.id == id) {
-          return c;
+      synchronized (kexLock) {
+        if (in_kex) {
+          kexLock.wait(50);
         }
       }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new InterruptedIOException("interrupted while waiting for rekeying");
     } finally {
-      l.unlock();
+      if (metrics != null) {
+        metrics.end(SessionFlowMetrics.Phase.REKEY_WAIT, waiting);
+      }
     }
-    return null;
+  }
+
+  Channel getChannelById(int id) {
+    return channels.get(id);
   }
 
   Buffer read(Buffer buf) throws Exception {
@@ -1601,7 +1657,7 @@ public class Session {
       kex.clearK();
     }
     negotiatedAlgorithms = guess;
-    in_kex = false;
+    exitKex();
     if (doStrictKex) {
       seqi = 0;
       if (getLogger().isEnabled(Logger.INFO)) {
@@ -1766,19 +1822,7 @@ public class Session {
     long t = getTimeout();
     while (true) {
       if (in_kex) {
-        if (t > 0L && (System.currentTimeMillis() - kex_start_time) > t) {
-          throw new JSchException("timeout in waiting for rekeying process.");
-        }
-        long waiting = metrics != null ? metrics.begin(SessionFlowMetrics.Phase.REKEY_WAIT) : 0;
-        try {
-          Thread.sleep(10);
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-          throw new InterruptedIOException("interrupted while waiting for rekeying");
-        } finally {
-          if (metrics != null)
-            metrics.end(SessionFlowMetrics.Phase.REKEY_WAIT, waiting);
-        }
+        waitForRekey(t, metrics, false);
         continue;
       }
       synchronized (c) {
@@ -1878,9 +1922,6 @@ public class Session {
     // System.err.println("in_kex="+in_kex+" "+(packet.buffer.getCommand()));
     long t = getTimeout();
     while (in_kex) {
-      if (t > 0L && (System.currentTimeMillis() - kex_start_time) > t && !in_prompt) {
-        throw new JSchException("timeout in waiting for rekeying process.");
-      }
       byte command = packet.buffer.getCommand();
       // System.err.println("command: "+command);
       if (command == SSH_MSG_KEXINIT || command == SSH_MSG_NEWKEYS || command == SSH_MSG_KEXDH_INIT
@@ -1889,14 +1930,7 @@ public class Session {
           || command == SSH_MSG_KEX_DH_GEX_REQUEST || command == SSH_MSG_DISCONNECT) {
         break;
       }
-      long waiting = metrics != null ? metrics.begin(SessionFlowMetrics.Phase.REKEY_WAIT) : 0;
-      try {
-        Thread.sleep(10);
-      } catch (InterruptedException e) {
-      } finally {
-        if (metrics != null)
-          metrics.end(SessionFlowMetrics.Phase.REKEY_WAIT, waiting);
-      }
+      waitForRekey(t, metrics, true);
     }
     _write(packet, windowChannel);
   }
@@ -2333,7 +2367,7 @@ public class Session {
         }
       }
     } catch (Exception e) {
-      in_kex = false;
+      exitKex();
       if (getLogger().isEnabled(Logger.INFO)) {
         getLogger().log(Logger.INFO,
             "Caught an exception, leaving main loop due to " + e.getMessage(), e);
@@ -2354,13 +2388,7 @@ public class Session {
   }
 
   void delChannel(Channel c) {
-    Lock l = channelsLock.writeLock();
-    l.lock();
-    try {
-      channels.remove(c);
-    } finally {
-      l.unlock();
-    }
+    channels.remove(c.id, c);
   }
 
   public void disconnect() {
@@ -2382,7 +2410,7 @@ public class Session {
     l.lock();
     try {
       disconnectingChannels = true;
-      channelsCopy = new ArrayList<>(channels);
+      channelsCopy = new ArrayList<>(channels.values());
     } finally {
       l.unlock();
     }
@@ -2399,6 +2427,7 @@ public class Session {
     }
 
     isConnected = false;
+    exitKex();
 
     PortWatcher.delPort(this);
     ChannelForwardedTCPIP.delPort(this);
@@ -2434,6 +2463,10 @@ public class Session {
     }
     io = null;
     socket = null;
+    if (paddingRandom != null) {
+      paddingRandom.clear();
+      paddingRandom = null;
+    }
     l.lock();
     try {
       disconnectingChannels = false;
@@ -3047,7 +3080,7 @@ public class Session {
     try {
       if (!disconnectingChannels && isConnected) {
         channel.setSession(this);
-        channels.add(channel);
+        channels.put(channel.id, channel);
         return channel;
       } else {
         return null;
