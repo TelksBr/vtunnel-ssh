@@ -42,7 +42,9 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -125,6 +127,31 @@ public class Session {
     flowMetrics = metrics;
   }
 
+  SessionFlowMetrics getFlowMetrics() {
+    return flowMetrics;
+  }
+
+  public void setSocketConfigurer(SocketConfigurer configurer) {
+    this.socketConfigurer = configurer;
+  }
+
+  public void addDisconnectListener(SessionDisconnectListener listener) {
+    if (listener != null) {
+      disconnectListeners.addIfAbsent(listener);
+    }
+  }
+
+  public void removeDisconnectListener(SessionDisconnectListener listener) {
+    if (listener != null) {
+      disconnectListeners.remove(listener);
+    }
+  }
+
+  /** Last measured keepalive round-trip time in nanoseconds, or -1 if none yet. */
+  public long getLastKeepAliveRttNanos() {
+    return lastKeepAliveRttNanos;
+  }
+
   private Socket socket;
   private int timeout = 0;
 
@@ -147,6 +174,14 @@ public class Session {
   private Object lock = new Object();
   private final Object kexLock = new Object();
   private PaddingRandom paddingRandom;
+  private volatile SessionWriter asyncWriter;
+  private volatile SocketConfigurer socketConfigurer;
+  private final CopyOnWriteArrayList<SessionDisconnectListener> disconnectListeners =
+      new CopyOnWriteArrayList<>();
+  private final AtomicBoolean disconnectNotified = new AtomicBoolean(false);
+  private volatile Throwable disconnectCause;
+  private volatile long keepAliveSentNanos = 0L;
+  private volatile long lastKeepAliveRttNanos = -1L;
 
 
   InputStream in = null;
@@ -225,6 +260,10 @@ public class Session {
       throw new JSchException("session is already connected");
     }
     initialKex = true;
+    disconnectNotified.set(false);
+    disconnectCause = null;
+    lastKeepAliveRttNanos = -1L;
+    keepAliveSentNanos = 0L;
 
     io = new IO();
     if (random == null) {
@@ -258,6 +297,7 @@ public class Session {
         }
         // if(timeout>0){ socket.setSoTimeout(timeout); }
         socket.setTcpNoDelay(true);
+        applySocketConfigurer(socket);
         io.setInputStream(wrapTransportInput(in));
         io.setOutputStream(out);
       } else {
@@ -550,6 +590,9 @@ public class Session {
 
       synchronized (lock) {
         if (isConnected) {
+          if (!"no".equals(getConfig("session_async_writer"))) {
+            startAsyncWriter();
+          }
           connectThread = getThreadFactory().newThread(this::run);
           connectThread.setName("Connect thread " + host + " session");
           if (daemon_thread) {
@@ -1273,10 +1316,42 @@ public class Session {
     return cached;
   }
 
+  void applySocketConfigurer(Socket target) throws IOException {
+    SocketConfigurer configurer = this.socketConfigurer;
+    if (configurer != null && target != null) {
+      configurer.configure(target);
+    }
+  }
+
+  void startAsyncWriter() {
+    if (asyncWriter != null) {
+      return;
+    }
+    int limit = SessionWriter.DEFAULT_CHANNEL_QUEUE_LIMIT;
+    String configured = getConfig("session_writer_channel_queue_limit");
+    if (configured != null) {
+      try {
+        limit = Integer.parseInt(configured.trim());
+      } catch (NumberFormatException ignored) {
+      }
+    }
+    SessionWriter writer = new SessionWriter(this, limit);
+    this.asyncWriter = writer;
+    writer.start();
+  }
+
+  boolean isInKex() {
+    return in_kex;
+  }
+
   void exitKex() {
     synchronized (kexLock) {
       in_kex = false;
       kexLock.notifyAll();
+    }
+    SessionWriter writer = this.asyncWriter;
+    if (writer != null) {
+      writer.signalKexStateChanged();
     }
   }
 
@@ -1880,7 +1955,7 @@ public class Session {
         }
       }
       if (sendit) {
-        _write(packet);
+        _write(packet, c, null, false);
         if (length == 0) {
           return;
         }
@@ -1908,11 +1983,20 @@ public class Session {
         // }
       }
     }
-    _write(packet);
+    _write(packet, c, null, false);
   }
 
   void write(Packet packet) throws Exception {
     write(packet, null);
+  }
+
+  void writeChannelControl(Packet packet, Channel channel) throws Exception {
+    SessionFlowMetrics metrics = flowMetrics;
+    long t = getTimeout();
+    while (in_kex) {
+      waitForRekey(t, metrics, true);
+    }
+    _write(packet, channel, null, true);
   }
 
   // Receive-window updates must not wait behind a data writer waiting for peer credit.
@@ -1932,14 +2016,71 @@ public class Session {
       }
       waitForRekey(t, metrics, true);
     }
-    _write(packet, windowChannel);
+    _write(packet, null, windowChannel, false);
   }
 
-  private void _write(Packet packet) throws Exception {
-    _write(packet, null);
+  private void _write(Packet packet, Channel dataChannel, Channel windowChannel,
+      boolean channelOrderedControl) throws Exception {
+    SessionWriter writer = this.asyncWriter;
+    if (writer != null) {
+      writer.enqueue(packet, dataChannel, windowChannel, channelOrderedControl);
+      return;
+    }
+    _writeSync(packet, windowChannel);
   }
 
-  private void _write(Packet packet, Channel windowChannel) throws Exception {
+  boolean encodeForAsyncWriter(Packet packet, Channel windowChannel) throws Exception {
+    SessionFlowMetrics metrics = flowMetrics;
+    boolean initialKex = this.initialKex;
+    boolean doStrictKex = this.doStrictKex;
+    boolean enable_strict_kex = this.enable_strict_kex;
+    boolean require_strict_kex = this.require_strict_kex;
+    boolean resetSeqo = packet.buffer.getCommand() == SSH_MSG_NEWKEYS && doStrictKex;
+
+    synchronized (lock) {
+      if (windowChannel != null && windowChannel.close) {
+        return false;
+      }
+      long encoding = metrics != null ? metrics.begin(SessionFlowMetrics.Phase.ENCODE) : 0;
+      try {
+        encode(packet);
+      } finally {
+        if (metrics != null) {
+          metrics.end(SessionFlowMetrics.Phase.ENCODE, encoding);
+        }
+      }
+      if (++seqo == 0 && (enable_strict_kex || require_strict_kex) && initialKex) {
+        throw new JSchStrictKexException("outgoing sequence number wrapped during initial KEX");
+      }
+      if (resetSeqo) {
+        seqo = 0;
+      }
+    }
+    if (resetSeqo && io != null && getLogger().isEnabled(Logger.INFO)) {
+      getLogger().log(Logger.INFO,
+          "Reset outgoing sequence number after sending SSH_MSG_NEWKEYS for strict KEX");
+    }
+    return true;
+  }
+
+  void writeRawForAsyncWriter(byte[] data, int offset, int length, int packets) throws IOException {
+    SessionFlowMetrics metrics = flowMetrics;
+    IO currentIo = this.io;
+    if (currentIo == null) {
+      throw new IOException("SSH transport IO is closed");
+    }
+    long writing = metrics != null ? metrics.begin(SessionFlowMetrics.Phase.TRANSPORT_WRITE) : 0;
+    try {
+      currentIo.put(data, offset, length);
+    } finally {
+      if (metrics != null) {
+        metrics.end(SessionFlowMetrics.Phase.TRANSPORT_WRITE, writing);
+        metrics.coalescedBatch(packets);
+      }
+    }
+  }
+
+  private void _writeSync(Packet packet, Channel windowChannel) throws Exception {
     SessionFlowMetrics metrics = flowMetrics;
     boolean initialKex = this.initialKex;
     boolean doStrictKex = this.doStrictKex;
@@ -2359,6 +2500,8 @@ public class Session {
                 grr.setPort(buf.getInt());
               }
               t.interrupt();
+            } else {
+              recordKeepAliveReply();
             }
             break;
           default:
@@ -2367,6 +2510,7 @@ public class Session {
         }
       }
     } catch (Exception e) {
+      disconnectCause = e;
       exitKex();
       if (getLogger().isEnabled(Logger.INFO)) {
         getLogger().log(Logger.INFO,
@@ -2429,6 +2573,12 @@ public class Session {
     isConnected = false;
     exitKex();
 
+    SessionWriter writer = this.asyncWriter;
+    this.asyncWriter = null;
+    if (writer != null) {
+      writer.close();
+    }
+
     PortWatcher.delPort(this);
     ChannelForwardedTCPIP.delPort(this);
 
@@ -2481,6 +2631,7 @@ public class Session {
     seqi = 0;
     seqo = 0;
     initialKex = true;
+    notifyDisconnectListeners(disconnectCause);
     doStrictKex = false;
     doExtInfo = false;
     serverSigAlgs = null;
@@ -3388,6 +3539,29 @@ public class Session {
 
   private static final byte[] keepalivemsg = Util.str2byte("keepalive@jcraft.com");
 
+  private void notifyDisconnectListeners(Throwable cause) {
+    if (!disconnectNotified.compareAndSet(false, true)) {
+      return;
+    }
+    for (SessionDisconnectListener listener : disconnectListeners) {
+      try {
+        listener.onSessionDisconnected(this, cause);
+      } catch (Exception ignored) {
+      }
+    }
+  }
+
+  void recordKeepAliveReply() {
+    long sent = keepAliveSentNanos;
+    if (sent > 0L) {
+      long rtt = System.nanoTime() - sent;
+      if (rtt > 0L) {
+        lastKeepAliveRttNanos = rtt;
+      }
+      keepAliveSentNanos = 0L;
+    }
+  }
+
   public void sendKeepAliveMsg() throws Exception {
     Buffer buf = new Buffer();
     Packet packet = new Packet(buf);
@@ -3395,6 +3569,7 @@ public class Session {
     buf.putByte((byte) SSH_MSG_GLOBAL_REQUEST);
     buf.putString(keepalivemsg);
     buf.putByte((byte) 1);
+    keepAliveSentNanos = System.nanoTime();
     write(packet);
   }
 

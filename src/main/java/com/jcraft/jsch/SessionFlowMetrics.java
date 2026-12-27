@@ -15,7 +15,7 @@ import java.util.function.LongSupplier;
  */
 public final class SessionFlowMetrics {
   public enum Phase {
-    CREDIT_WAIT, REKEY_WAIT, WRITE_LOCK_WAIT, ENCODE, TRANSPORT_WRITE, CHANNEL_DELIVERY
+    CREDIT_WAIT, REKEY_WAIT, WRITE_LOCK_WAIT, WRITE_QUEUE_WAIT, ENCODE, TRANSPORT_WRITE, CHANNEL_DELIVERY
   }
 
   private final LongSupplier clock;
@@ -25,6 +25,8 @@ public final class SessionFlowMetrics {
   private final AtomicLongArray active = new AtomicLongArray(Phase.values().length);
   private final AtomicLong requestedDataBytes = new AtomicLong();
   private final AtomicLong fragments = new AtomicLong();
+  private final AtomicLong coalescedBatches = new AtomicLong();
+  private final AtomicLong coalescedPackets = new AtomicLong();
 
   public SessionFlowMetrics() {
     this(System::nanoTime);
@@ -59,6 +61,13 @@ public final class SessionFlowMetrics {
     fragments.incrementAndGet();
   }
 
+  void coalescedBatch(int packets) {
+    if (packets > 0) {
+      coalescedBatches.incrementAndGet();
+      coalescedPackets.addAndGet(packets);
+    }
+  }
+
   /** Nonblocking observation; fields are eventually consistent while operations are active. */
   public Snapshot snapshot() {
     Map<Phase, Timing> timings = new EnumMap<>(Phase.class);
@@ -67,18 +76,24 @@ public final class SessionFlowMetrics {
       timings.put(phase,
           new Timing(counts.get(index), totals.get(index), maxima.get(index), active.get(index)));
     }
-    return new Snapshot(timings, requestedDataBytes.get(), fragments.get());
+    return new Snapshot(timings, requestedDataBytes.get(), fragments.get(), coalescedBatches.get(),
+        coalescedPackets.get());
   }
 
   public static final class Snapshot {
     private final Map<Phase, Timing> timings;
     private final long requestedDataBytes;
     private final long fragments;
+    private final long coalescedBatches;
+    private final long coalescedPackets;
 
-    private Snapshot(Map<Phase, Timing> timings, long requestedDataBytes, long fragments) {
+    private Snapshot(Map<Phase, Timing> timings, long requestedDataBytes, long fragments,
+        long coalescedBatches, long coalescedPackets) {
       this.timings = Collections.unmodifiableMap(timings);
       this.requestedDataBytes = requestedDataBytes;
       this.fragments = fragments;
+      this.coalescedBatches = coalescedBatches;
+      this.coalescedPackets = coalescedPackets;
     }
 
     public Map<Phase, Timing> getTimings() {
@@ -92,6 +107,14 @@ public final class SessionFlowMetrics {
 
     public long getFragments() {
       return fragments;
+    }
+
+    public long getCoalescedBatches() {
+      return coalescedBatches;
+    }
+
+    public long getCoalescedPackets() {
+      return coalescedPackets;
     }
   }
 

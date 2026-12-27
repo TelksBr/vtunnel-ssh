@@ -688,7 +688,7 @@ public abstract class Channel {
       buf.putInt(i);
       synchronized (sendLock) {
         if (!close)
-          getSession().write(packet);
+          getSession().writeChannelControl(packet, this);
       }
     } catch (Exception e) {
       // System.err.println("Channel.eof");
@@ -744,7 +744,7 @@ public abstract class Channel {
       buf.putByte((byte) Session.SSH_MSG_CHANNEL_CLOSE);
       buf.putInt(i);
       synchronized (sendLock) {
-        getSession().write(packet);
+        getSession().writeChannelControl(packet, this);
       }
     } catch (Exception e) {
       // e.printStackTrace();
